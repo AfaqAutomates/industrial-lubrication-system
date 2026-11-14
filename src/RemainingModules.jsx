@@ -12,6 +12,7 @@ const emptyActivity = {
   activity_date: new Date().toISOString().slice(0, 10), running_hours: "", lubricant_id: "",
   quantity: "", quantity_unit: "L", reason: "routine", condition_before: "",
   condition_after: "", technician_name: "", sap_notification_no: "", remarks: "", status: "completed",
+  deduct_inventory: false, inventory_id: "",
 };
 const OIL_LIMIT_FIELDS = [
   ["density_15c", "Density at 15°C", "kg/L"], ["flash_point_coc", "Flash point COC", "°C"],
@@ -97,6 +98,10 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   const moduleLoadRequestRef = useRef(null);
 
   const [activityForm, setActivityForm] = useState(emptyActivity);
+  const [activityInventoryOptions, setActivityInventoryOptions] = useState([]);
+  const [activityInventoryLoading, setActivityInventoryLoading] = useState(false);
+  const [activityRequestId, setActivityRequestId] = useState(() => crypto.randomUUID());
+  const activityInventoryRequestRef = useRef(0);
   const [oilForm, setOilForm] = useState(emptyOil);
   const [reportFile, setReportFile] = useState(null);
   const [inventoryForm, setInventoryForm] = useState(emptyInventory);
@@ -116,10 +121,33 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   const [runningFileName, setRunningFileName] = useState("");
   const [settingDraft, setSettingDraft] = useState({});
 
+  async function loadActivityInventoryOptions(lubricantId) {
+    const requestId = ++activityInventoryRequestRef.current;
+    if (!lubricantId || !canEdit) {
+      setActivityInventoryOptions([]);
+      setActivityInventoryLoading(false);
+      return;
+    }
+    setActivityInventoryLoading(true);
+    try {
+      const { data, error } = await supabase.rpc("get_activity_inventory_options", { p_lubricant_id: lubricantId });
+      if (requestId !== activityInventoryRequestRef.current) return;
+      if (error) throw new Error(error.message);
+      setActivityInventoryOptions(data || []);
+    } catch (e) {
+      if (requestId === activityInventoryRequestRef.current) {
+        setActivityInventoryOptions([]);
+        setError(e.message || "Could not load inventory stores for this lubricant.");
+      }
+    } finally {
+      if (requestId === activityInventoryRequestRef.current) setActivityInventoryLoading(false);
+    }
+  }
+
   async function writeAudit(module, recordId, action, newData) {
     try {
       const { data } = await supabase.auth.getUser();
-      await supabase.from("audit_log").insert({ module, record_id: recordId || null, action, new_data: newData || null, changed_by: data?.user?.id || null });
+      await supabase.from("audit_log").insert({ table_name: module, record_id: recordId || null, action, new_data: newData || null, actor_id: data?.user?.id || null });
   } catch { /* Audit failure must not block the operational transaction. */ }
   }
 
@@ -275,15 +303,39 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   }, [scheduleRows, inventory, oils, oilLimits, alerts, lubricants, equipment, components]);
 
   async function saveActivity(e) {
-    e.preventDefault(); if (!activityForm.equipment_id) return setError("Select an equipment record before saving the activity."); setSaving(true); setError("");
+    e.preventDefault(); if (!canEdit) return setError("Your Activities access is view-only."); if (!activityForm.equipment_id) return setError("Select an equipment record before saving the activity."); setSaving(true); setError("");
     try {
-      const payload = { ...activityForm, equipment_id: activityForm.equipment_id, component_id: activityForm.component_id || null, requirement_id: activityForm.requirement_id || null, lubricant_id: activityForm.lubricant_id || null, running_hours: activityForm.running_hours === "" ? null : number(activityForm.running_hours), quantity: activityForm.quantity === "" ? null : number(activityForm.quantity) };
-      const { error } = await supabase.from("lubrication_activities").insert(payload); if (error) throw new Error(error.message);
-      setActivityForm(emptyActivity); setShowActivity(false); setNotice("Lubrication activity recorded."); await writeAudit("Activities", null, "create", payload); await loadModuleData();
+      if (activityForm.deduct_inventory && !activityForm.lubricant_id) throw new Error("Select the lubricant before deducting inventory.");
+      if (activityForm.deduct_inventory && !activityForm.inventory_id) throw new Error("Select the inventory store to deduct from.");
+      if (activityForm.deduct_inventory && number(activityForm.quantity) <= 0) throw new Error("Enter a quantity greater than zero before deducting inventory.");
+      const { deduct_inventory, inventory_id, ...formData } = activityForm;
+      const payload = { ...formData, equipment_id: activityForm.equipment_id, component_id: activityForm.component_id || null, requirement_id: activityForm.requirement_id || null, lubricant_id: activityForm.lubricant_id || null, running_hours: activityForm.running_hours === "" ? null : number(activityForm.running_hours), quantity: activityForm.quantity === "" ? null : number(activityForm.quantity) };
+      let activityId;
+      let activityWasInserted = true;
+      if (deduct_inventory) {
+        if (!inventory_id) throw new Error("Select the inventory store to deduct from.");
+        const { data, error } = await supabase.rpc("record_activity_with_inventory", {
+          p_activity_id: activityRequestId,
+          p_activity: payload,
+          p_inventory_id: inventory_id,
+        });
+        if (error) throw new Error(error.message);
+        activityId = data?.activity_id;
+        activityWasInserted = data?.inserted !== false;
+        if (!activityId) throw new Error("The database did not return the saved activity. Check the Activities list before trying again.");
+      } else {
+        const { data, error } = await supabase.from("lubrication_activities").insert(payload).select("id").single();
+        if (error) throw new Error(error.message);
+        activityId = data?.id;
+      }
+      setActivityForm(emptyActivity); setActivityInventoryOptions([]); setActivityRequestId(crypto.randomUUID()); setShowActivity(false);
+      setNotice(activityForm.deduct_inventory ? "Activity recorded and inventory deducted." : "Lubrication activity recorded.");
+      if (activityWasInserted) await writeAudit("Activities", activityId, "create", { ...payload, inventory_deducted: Boolean(deduct_inventory), inventory_id: deduct_inventory ? inventory_id : null });
+      await loadModuleData();
     } catch (e2) { setError(e2.message); } finally { setSaving(false); }
   }
   async function saveOil(e) {
-    e.preventDefault(); if (!oilForm.equipment_id) return setError("Select an equipment record before saving the oil-analysis sample."); setSaving(true); setError("");
+    e.preventDefault(); if (!canEdit) return setError("Your Oil Analysis access is view-only."); if (!oilForm.equipment_id) return setError("Select an equipment record before saving the oil-analysis sample."); setSaving(true); setError("");
     let attachmentPath = null;
     try {
       const payload = { ...oilForm, equipment_id: oilForm.equipment_id, component_id: oilForm.component_id || null, lubricant_id: oilForm.lubricant_id || null, running_hours: oilForm.running_hours === "" ? null : number(oilForm.running_hours), oil_hours: oilForm.oil_hours === "" ? null : number(oilForm.oil_hours) };
@@ -324,7 +376,7 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
     if (error) { setError(error.message); return; }
     window.open(data.signedUrl, "_blank", "noopener,noreferrer");
   }  async function saveInventory(e) {
-    e.preventDefault(); setSaving(true); setError("");
+    e.preventDefault(); if (!canEdit) return setError("Your Inventory access is view-only."); setSaving(true); setError("");
     try {
       const payload = { ...inventoryForm, lubricant_id: inventoryForm.lubricant_id, minimum_stock: number(inventoryForm.minimum_stock), critical_stock: number(inventoryForm.critical_stock), current_stock: number(inventoryForm.current_stock), updated_at: new Date().toISOString() };
       const existing = inventory.find(x => x.lubricant_id === payload.lubricant_id && x.store_location === payload.store_location);
@@ -348,6 +400,7 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
     }; reader.readAsArrayBuffer(file);
   }
   async function importRunningHours() {
+    if (!canEdit) return setError("Your Running Hours access is view-only.");
     if (!runningImport?.length) return setError("Choose an Excel file first.");
     if (!runningMapping.equipment || !runningMapping.hours) return setError("Map the COOISPI Resource Reference and Running Hours columns before importing.");
     if (!sourceResourceReferences.length) return setError("The selected resource-reference column has no values to import.");
@@ -373,6 +426,7 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
     } catch (e2) { setError(e2.message); } finally { setSaving(false); }
   }
   async function acknowledgeAlert(item) {
+    if (!canEdit) return setError("Your Alerts access is view-only.");
     if (saving || moduleLoading) return;
     const existing = alerts.find(x => x.id === item.id);
     if (!existing) { setNotice("This is a live calculated alert; it will clear automatically when the condition is corrected."); return; }
@@ -386,6 +440,7 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
     finally { setSaving(false); }
   }
   async function saveSetting(key) {
+    if (!canEdit) return setError("Your Settings access is view-only.");
     if (saving || moduleLoading) return;
     const value = settingDraft[key];
     const existing = settings.find(x => x.setting_key === key);
@@ -459,8 +514,8 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   </>;
 
   if (page === "Activities") return <>
-    {showActivity && <ModuleForm title="Record lubrication activity" subtitle="Record actual work independently of whether an SAP notification exists." onClose={()=>setShowActivity(false)} onSubmit={saveActivity} saving={saving} saveText="Record activity"><div className="module-form-grid"><MField label="Equipment"><SearchableSelect value={activityForm.equipment_id} onChange={(value)=>setActivityForm({...activityForm,equipment_id:value,component_id:""})} options={activityEquipment.filter(x=>x.status==="active").map(x=>({value:x.id,label:`${x.sap_equipment_no} — ${x.description}`}))} placeholder="Select equipment" searchPlaceholder="Search SAP number or equipment name…"/></MField><MField label="Component"><select value={activityForm.component_id} onChange={e=>setActivityForm({...activityForm,component_id:e.target.value})}><option value="">Select component</option>{activityComponents.filter(x=>x.equipment_id===activityForm.equipment_id).map(x=><option key={x.id} value={x.id}>{x.component_name}</option>)}</select></MField><MField label="Requirement"><select value={activityForm.requirement_id} onChange={e=>setActivityForm({...activityForm,requirement_id:e.target.value})}><option value="">Not linked</option>{activityRequirements.filter(x=>x.component_id===activityForm.component_id && x.is_active).map(x=><option key={x.id} value={x.id}>{x.method || "Lubrication requirement"}</option>)}</select></MField><MField label="Activity type"><select value={activityForm.activity_type} onChange={e=>setActivityForm({...activityForm,activity_type:e.target.value})}>{["lubrication","greasing","top_up","oil_replacement","inspection","oil_level_check","condition_check","other"].map(x=><option key={x} value={x}>{x.replaceAll("_"," ")}</option>)}</select></MField><MField label="Activity date"><input type="date" required value={activityForm.activity_date} onChange={e=>setActivityForm({...activityForm,activity_date:e.target.value})}/></MField><MField label="Running hours"><input type="number" min="0" step="0.1" value={activityForm.running_hours} onChange={e=>setActivityForm({...activityForm,running_hours:e.target.value})}/></MField><MField label="Lubricant"><select value={activityForm.lubricant_id} onChange={e=>setActivityForm({...activityForm,lubricant_id:e.target.value})}><option value="">Not specified</option>{activityLubricants.filter(x=>x.status==="active").map(x=><option key={x.id} value={x.id}>{labelLubricant(activityLubricants,x.id)}</option>)}</select></MField><MField label="Quantity"><input type="number" min="0" step="any" value={activityForm.quantity} onChange={e=>setActivityForm({...activityForm,quantity:e.target.value})}/></MField><MField label="Unit"><input value={activityForm.quantity_unit} onChange={e=>setActivityForm({...activityForm,quantity_unit:e.target.value})}/></MField><MField label="Reason"><select value={activityForm.reason} onChange={e=>setActivityForm({...activityForm,reason:e.target.value})}>{["routine","inspection_finding","emergency","corrective_action","low_oil_level","leakage","oil_analysis_recommendation","other"].map(x=><option key={x} value={x}>{x.replaceAll("_"," ")}</option>)}</select></MField><MField label="Technician / performer"><input value={activityForm.technician_name} onChange={e=>setActivityForm({...activityForm,technician_name:e.target.value})}/></MField><MField label="SAP Notification #"><input value={activityForm.sap_notification_no} onChange={e=>setActivityForm({...activityForm,sap_notification_no:e.target.value})}/></MField><MField label="Condition before"><input value={activityForm.condition_before} onChange={e=>setActivityForm({...activityForm,condition_before:e.target.value})}/></MField><MField label="Condition after"><input value={activityForm.condition_after} onChange={e=>setActivityForm({...activityForm,condition_after:e.target.value})}/></MField><MField label="Remarks" full><textarea rows="3" value={activityForm.remarks} onChange={e=>setActivityForm({...activityForm,remarks:e.target.value})}/></MField></div></ModuleForm>}
-    <ModulePanel title="Lubrication activities" subtitle={`${filteredActivities.length} activity records`} action={<div className="module-toolbar"><input placeholder="Search activities..." value={activitySearch} onChange={e=>setActivitySearch(e.target.value)}/><button className="primary-button" onClick={()=>setShowActivity(true)}>+ Record activity</button></div>}><div className="table-wrap"><table><thead><tr><th>DATE</th><th>EQUIPMENT</th><th>COMPONENT</th><th>ACTIVITY</th><th>LUBRICANT</th><th>QTY</th><th>RUNNING HOURS</th><th>TECHNICIAN</th><th>SAP NOTIFICATION</th><th>STATUS</th></tr></thead><tbody>{filteredActivities.map(a=><tr key={a.id}><td>{fmtDate(a.activity_date)}</td><td><strong>{labelEquipment(activityEquipment,a.equipment_id)}</strong></td><td>{labelComponent(activityEquipment,activityComponents,a.component_id)}</td><td>{a.activity_type?.replaceAll("_"," ")}</td><td>{labelLubricant(activityLubricants,a.lubricant_id)}</td><td>{a.quantity == null ? "—" : `${a.quantity} ${a.quantity_unit || ""}`}</td><td>{a.running_hours == null ? "—" : `${a.running_hours} h`}</td><td>{a.technician_name || "—"}</td><td>{a.sap_notification_no || "—"}</td><td><Badge value={a.status}/></td></tr>)}</tbody></table></div></ModulePanel>
+    {showActivity && <ModuleForm title="Record lubrication activity" subtitle="Record actual work independently of whether an SAP notification exists." onClose={()=>setShowActivity(false)} onSubmit={saveActivity} saving={saving} saveText="Record activity"><div className="module-form-grid"><MField label="Equipment"><SearchableSelect value={activityForm.equipment_id} onChange={(value)=>setActivityForm({...activityForm,equipment_id:value,component_id:""})} options={activityEquipment.filter(x=>x.status==="active").map(x=>({value:x.id,label:`${x.sap_equipment_no} — ${x.description}`}))} placeholder="Select equipment" searchPlaceholder="Search SAP number or equipment name…"/></MField><MField label="Component"><select value={activityForm.component_id} onChange={e=>setActivityForm({...activityForm,component_id:e.target.value})}><option value="">Select component</option>{activityComponents.filter(x=>x.equipment_id===activityForm.equipment_id).map(x=><option key={x.id} value={x.id}>{x.component_name}</option>)}</select></MField><MField label="Requirement"><select value={activityForm.requirement_id} onChange={e=>setActivityForm({...activityForm,requirement_id:e.target.value})}><option value="">Not linked</option>{activityRequirements.filter(x=>x.component_id===activityForm.component_id && x.is_active).map(x=><option key={x.id} value={x.id}>{x.method || "Lubrication requirement"}</option>)}</select></MField><MField label="Activity type"><select value={activityForm.activity_type} onChange={e=>setActivityForm({...activityForm,activity_type:e.target.value})}>{["lubrication","greasing","top_up","oil_replacement","inspection","oil_level_check","condition_check","other"].map(x=><option key={x} value={x}>{x.replaceAll("_"," ")}</option>)}</select></MField><MField label="Activity date"><input type="date" required value={activityForm.activity_date} onChange={e=>setActivityForm({...activityForm,activity_date:e.target.value})}/></MField><MField label="Running hours"><input type="number" min="0" step="0.1" value={activityForm.running_hours} onChange={e=>setActivityForm({...activityForm,running_hours:e.target.value})}/></MField><MField label="Lubricant"><select value={activityForm.lubricant_id} onChange={e=>{const lubricantId=e.target.value;setActivityForm({...activityForm,lubricant_id:lubricantId,inventory_id:""});setActivityInventoryOptions([]);if(activityForm.deduct_inventory)void loadActivityInventoryOptions(lubricantId);}}><option value="">Not specified</option>{activityLubricants.filter(x=>x.status==="active").map(x=><option key={x.id} value={x.id}>{labelLubricant(activityLubricants,x.id)}</option>)}</select></MField><MField label="Quantity"><input type="number" min="0" step="any" value={activityForm.quantity} onChange={e=>setActivityForm({...activityForm,quantity:e.target.value})}/></MField><MField label="Unit"><input value={activityForm.quantity_unit} onChange={e=>setActivityForm({...activityForm,quantity_unit:e.target.value})}/></MField><label className="inventory-deduction-toggle"><input type="checkbox" checked={activityForm.deduct_inventory} onChange={e=>{const checked=e.target.checked;setActivityForm(current=>({...current,deduct_inventory:checked,inventory_id:checked?current.inventory_id:""}));if(checked)void loadActivityInventoryOptions(activityForm.lubricant_id);else setActivityInventoryOptions([]);}}/><span><strong>Deduct this quantity from inventory</strong><small>Optional. If selected, the activity and stock change are saved together.</small></span></label>{activityForm.deduct_inventory&&<><MField label="Inventory store to deduct from" full><select value={activityForm.inventory_id} onChange={e=>setActivityForm({...activityForm,inventory_id:e.target.value})} disabled={activityInventoryLoading||!activityForm.lubricant_id}><option value="">{activityInventoryLoading?"Loading stores…":!activityForm.lubricant_id?"Select a lubricant first":activityInventoryOptions.length?"Select a store":"No stock record found for this lubricant"}</option>{activityInventoryOptions.map(item=><option key={item.id} value={item.id}>{item.store_location||"Unspecified store"} — {item.current_stock} {item.unit}</option>)}</select></MField><p className="inventory-deduction-help">The activity quantity and unit must match the selected stock item. The system will stop the save if stock is insufficient.</p></>}<MField label="Reason"><select value={activityForm.reason} onChange={e=>setActivityForm({...activityForm,reason:e.target.value})}>{["routine","inspection_finding","emergency","corrective_action","low_oil_level","leakage","oil_analysis_recommendation","other"].map(x=><option key={x} value={x}>{x.replaceAll("_"," ")}</option>)}</select></MField><MField label="Technician / performer"><input value={activityForm.technician_name} onChange={e=>setActivityForm({...activityForm,technician_name:e.target.value})}/></MField><MField label="SAP Notification #"><input value={activityForm.sap_notification_no} onChange={e=>setActivityForm({...activityForm,sap_notification_no:e.target.value})}/></MField><MField label="Condition before"><input value={activityForm.condition_before} onChange={e=>setActivityForm({...activityForm,condition_before:e.target.value})}/></MField><MField label="Condition after"><input value={activityForm.condition_after} onChange={e=>setActivityForm({...activityForm,condition_after:e.target.value})}/></MField><MField label="Remarks" full><textarea rows="3" value={activityForm.remarks} onChange={e=>setActivityForm({...activityForm,remarks:e.target.value})}/></MField></div></ModuleForm>}
+    <ModulePanel title="Lubrication activities" subtitle={`${filteredActivities.length} activity records`} action={<div className="module-toolbar"><input placeholder="Search activities..." value={activitySearch} onChange={e=>setActivitySearch(e.target.value)}/><button className="primary-button" onClick={()=>{setActivityForm(emptyActivity);setActivityInventoryOptions([]);setActivityRequestId(crypto.randomUUID());setShowActivity(true);}}>+ Record activity</button></div>}><div className="table-wrap"><table><thead><tr><th>DATE</th><th>EQUIPMENT</th><th>COMPONENT</th><th>ACTIVITY</th><th>LUBRICANT</th><th>QTY</th><th>RUNNING HOURS</th><th>TECHNICIAN</th><th>SAP NOTIFICATION</th><th>STATUS</th></tr></thead><tbody>{filteredActivities.map(a=><tr key={a.id}><td>{fmtDate(a.activity_date)}</td><td><strong>{labelEquipment(activityEquipment,a.equipment_id)}</strong></td><td>{labelComponent(activityEquipment,activityComponents,a.component_id)}</td><td>{a.activity_type?.replaceAll("_"," ")}</td><td>{labelLubricant(activityLubricants,a.lubricant_id)}</td><td>{a.quantity == null ? "—" : `${a.quantity} ${a.quantity_unit || ""}`}</td><td>{a.running_hours == null ? "—" : `${a.running_hours} h`}</td><td>{a.technician_name || "—"}</td><td>{a.sap_notification_no || "—"}</td><td><Badge value={a.status}/></td></tr>)}</tbody></table></div></ModulePanel>
   </>;
 
   if (page === "Running Hours") return <>
