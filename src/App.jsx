@@ -28,7 +28,10 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession);
+      // Token refreshes keep the signed-in user the same. Avoid replacing the
+      // session object in that case, which would reload the profile and
+      // temporarily unmount Dashboard (discarding the selected page and drafts).
+      setSession((current) => current?.user?.id === newSession?.user?.id ? current : newSession);
       const idleEnded = idleSignOutRef.current;
       setNotice(idleEnded ? "You were signed out after 15 minutes without activity." : "");
       idleSignOutRef.current = false;

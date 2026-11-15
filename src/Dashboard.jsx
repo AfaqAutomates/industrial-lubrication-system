@@ -82,7 +82,10 @@ function Icon({ name, size = 18 }) {
 }
 
 function Dashboard({ profile }) {
-  const [activePage, setActivePage] = useState("Dashboard");
+  const [activePage, setActivePage] = useState(() => {
+    try { return sessionStorage.getItem("lub-app-active-page") || "Dashboard"; }
+    catch { return "Dashboard"; }
+  });
   const [plants, setPlants] = useState([]);
   const [areas, setAreas] = useState([]);
   const [equipment, setEquipment] = useState([]);
@@ -264,7 +267,11 @@ function Dashboard({ profile }) {
   const currentPage = permittedPages.includes(activePage) ? activePage : permittedPages[0] || "No access";
   const canEditCurrentPage = isMasterAdmin || accessLevel(currentPage) === "edit";
   const visibleNavigation = navigation.map(group => ({ ...group, items: group.items.filter(item => permittedPages.includes(item)) })).filter(group => group.items.length > 0);
-  function go(page) { if (!permittedPages.includes(page)) return; setActivePage(page); setMobileNavOpen(false); clearMessages(); setSearch(""); setStatusFilter("all"); }
+  function go(page) {
+    if (!permittedPages.includes(page)) return;
+    try { sessionStorage.setItem("lub-app-active-page", page); } catch { /* Keep navigation usable if browser storage is unavailable. */ }
+    setActivePage(page); setMobileNavOpen(false); clearMessages(); setSearch(""); setStatusFilter("all");
+  }
   function updateForm(e) { const { name, value } = e.target; setForm((p) => ({ ...p, [name]: value, ...(name === "plant_id" ? { area_id: "" } : {}) })); }
 
   async function saveEquipment(e) {
