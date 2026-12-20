@@ -119,6 +119,8 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   function updateOilField(name, value) { setOilForm((current) => ({ ...current, [name]: value })); }
   const [showInventory, setShowInventory] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [scheduleSort, setScheduleSort] = useState("urgency");
+  const [scheduleSearch, setScheduleSearch] = useState("");
   const [activitySearch, setActivitySearch] = useState("");
   const [oilSearch, setOilSearch] = useState("");
   const [alertFilter, setAlertFilter] = useState("open");
@@ -272,6 +274,26 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
       return { ...r, component: c, equipment: eq, last, currentHours, calendarDue, hoursDue, status, dueReason, calendarDays, hourDelta };
     }).filter(Boolean).sort((a,b) => ({ overdue: 0, "due-soon": 1, scheduled: 2 }[a.status] - ({ overdue: 0, "due-soon": 1, scheduled: 2 }[b.status])));
   }, [requirements, components, equipment, activities, hoursByEquipment]);
+
+  const visibleScheduleRows = useMemo(() => {
+    const rank = { overdue: 0, "due-soon": 1, scheduled: 2 };
+    const compareNumber = (a, b) => (a == null || !Number.isFinite(a) ? Infinity : a) - (b == null || !Number.isFinite(b) ? Infinity : b) || 0;
+    const equipmentOrder = (a, b) => String(a.equipment.sap_equipment_no || "").localeCompare(String(b.equipment.sap_equipment_no || ""), undefined, { numeric: true }) || String(a.component.component_name || "").localeCompare(String(b.component.component_name || "")) || String(a.id).localeCompare(String(b.id));
+    const triggerOrder = (a, b) => {
+      const aHours = a.frequency_basis === "running_hours";
+      const bHours = b.frequency_basis === "running_hours";
+      if (aHours !== bHours) return Number(aHours) - Number(bHours);
+      return compareNumber(aHours ? a.hourDelta : a.calendarDays, bHours ? b.hourDelta : b.calendarDays);
+    };
+    const query = scheduleSearch.trim().toLowerCase();
+    return scheduleRows.filter(row => !query || [row.equipment.sap_equipment_no, row.equipment.description, row.component.component_name, row.method, row.status].join(" ").toLowerCase().includes(query))
+      .sort((a, b) => {
+        if (scheduleSort === "equipment") return equipmentOrder(a, b);
+        if (scheduleSort === "date") return compareNumber(a.frequency_basis === "running_hours" ? null : a.calendarDays, b.frequency_basis === "running_hours" ? null : b.calendarDays) || equipmentOrder(a, b);
+        if (scheduleSort === "hours") return compareNumber(a.frequency_basis === "calendar" ? null : a.hourDelta, b.frequency_basis === "calendar" ? null : b.hourDelta) || equipmentOrder(a, b);
+        return rank[a.status] - rank[b.status] || triggerOrder(a, b) || equipmentOrder(a, b);
+      });
+  }, [scheduleRows, scheduleSort, scheduleSearch]);
 
   const derivedAlerts = useMemo(() => {
     const result = [];
@@ -518,7 +540,13 @@ export default function RemainingModules({ page, profile, canEdit, equipment, co
   if (page === "Work Schedule") return <>
     <ModulePanel title="Lubrication work schedule" subtitle={`${scheduleRows.length} approved requirements evaluated against current calendar and running hours.`} action={<button className="secondary-button" onClick={loadModuleData} disabled={moduleLoading}>{moduleLoading ? "Refreshing…" : "Refresh schedule"}</button>}>
       <div className="schedule-summary"><div><b>{scheduleRows.filter(x=>x.status==="overdue").length}</b><span>Overdue</span></div><div><b>{scheduleRows.filter(x=>x.status==="due-soon").length}</b><span>Due soon</span></div><div><b>{scheduleRows.filter(x=>x.status==="scheduled").length}</b><span>Scheduled</span></div></div>
-      <div className="table-wrap"><table><thead><tr><th>EQUIPMENT</th><th>COMPONENT</th><th>ACTIVITY</th><th>DUE DATE</th><th>DUE HOURS</th><th>CURRENT HOURS</th><th>TRIGGER</th><th>STATUS</th></tr></thead><tbody>{scheduleRows.map(x=><tr key={x.id}><td><strong>{x.equipment.sap_equipment_no}</strong><small className="cell-sub">{x.equipment.description}</small></td><td>{x.component.component_name}</td><td>{x.method || "Lubrication"}</td><td>{fmtDate(x.calendarDue)}</td><td>{x.hoursDue == null ? "—" : `${Math.round(x.hoursDue)} h`}</td><td>{x.currentHours == null ? "—" : `${Math.round(x.currentHours)} h`}</td><td>{x.dueReason}</td><td><Badge value={x.status} tone={x.status}/></td></tr>)}</tbody></table></div>
+      <div className="schedule-controls">
+        <label><span>Search schedule</span><input type="search" value={scheduleSearch} onChange={e => setScheduleSearch(e.target.value)} placeholder="Equipment, component or method" /></label>
+        <label><span>Sort by</span><select value={scheduleSort} onChange={e => setScheduleSort(e.target.value)}><option value="urgency">Urgency first</option><option value="equipment">Equipment number</option><option value="date">Due date</option><option value="hours">Hours remaining</option></select></label>
+        <small aria-live="polite">{visibleScheduleRows.length} of {scheduleRows.length} requirements</small>
+      </div>
+      <div className="table-wrap schedule-table"><table><thead><tr><th>EQUIPMENT</th><th>COMPONENT</th><th>ACTIVITY</th><th>DUE DATE</th><th>DUE HOURS</th><th>CURRENT HOURS</th><th>TRIGGER</th><th>STATUS</th></tr></thead><tbody>{visibleScheduleRows.map(x=><tr key={x.id}><td data-label="Equipment"><strong>{x.equipment.sap_equipment_no}</strong><small className="cell-sub">{x.equipment.description}</small></td><td data-label="Component">{x.component.component_name}</td><td data-label="Activity">{x.method || "Lubrication"}</td><td data-label="Due date">{fmtDate(x.calendarDue)}</td><td data-label="Due hours">{x.hoursDue == null ? "—" : `${Math.round(x.hoursDue)} h`}</td><td data-label="Current hours">{x.currentHours == null ? "—" : `${Math.round(x.currentHours)} h`}</td><td data-label="Trigger">{x.dueReason}</td><td data-label="Status"><Badge value={x.status} tone={x.status}/></td></tr>)}</tbody></table></div>
+      {!visibleScheduleRows.length && <p className="schedule-empty">No matching schedule requirements.</p>}
     </ModulePanel>
   </>;
 
